@@ -1,6 +1,6 @@
 # BaiInf fork 开发约定
 
-长期开发分支为 `dev`。本轮起点是 b11946，提交 `8ca4060b7e30e76baaa5670ee1ec1b760b7f8552`。
+唯一产品线为 `dev`。每次升级先取官方 HEAD，在当前优化版上合并并验证两边历史和模型行为。禁止直接用官方提交或旧 main 构建 BaiInf。
 
 已加入四项本机验收改动：F32图捕获复制修正、转置拼接、专家加权汇总调度、四warp专家索引。三项性能分支在Linux HIP默认开启，仍严格匹配gfx1151与各自张量形状；设置对应 `BAIINF_PARITY_CONCAT`、`BAIINF_PARITY_REDUCTION`、`BAIINF_PARITY_IDS` 为0可关闭。其他平台默认关闭，设置1仅供独立验收。复制修正限Linux HIP图捕获。没有加入整数诊断kernel或GPU读回。
 

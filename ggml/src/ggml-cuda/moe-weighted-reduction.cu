@@ -1,4 +1,6 @@
+#include "common-context.cuh"
 #include "moe-weighted-reduction.cuh"
+#include "convert.cuh"
 
 #include <cstring>
 
@@ -12,13 +14,15 @@ static const bool baiinf_parity_reduction = []() {
     GGML_ABORT("BAIINF_PARITY_REDUCTION must be 0 or 1, got '%s'", value);
 }();
 
-static __global__ void moe_weighted_reduction_f32(const float * __restrict__ experts,
-                                                  const float * __restrict__ expert_scale,
-                                                  const float * __restrict__ weights,
-                                                  float * __restrict__ dst,
-                                                  const int64_t n_embd,
-                                                  const int     n_expert_used,
-                                                  const bool    columns_first) {
+// T: type of the experts and of dst (float or nv_bfloat16), the sum is F32
+template <typename T>
+static __global__ void moe_weighted_reduction(const T *     __restrict__ experts,
+                                              const float * __restrict__ expert_scale,
+                                              const float * __restrict__ weights,
+                                              T *           __restrict__ dst,
+                                              const int64_t n_embd,
+                                              const int     n_expert_used,
+                                              const bool    columns_first) {
     const int64_t token = columns_first ? blockIdx.y : blockIdx.x;
     const int64_t col   = (int64_t) (columns_first ? blockIdx.x : blockIdx.y) * blockDim.x + threadIdx.x;
     if (col >= n_embd) {
@@ -27,20 +31,21 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
 
     const uint64_t first_row   = (uint64_t) token * n_expert_used;
     const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
-    float          sum         = (experts[first_row * n_embd + col] * first_scale) * weights[first_row];
+    float          sum         = (ggml_cuda_cast<float>(experts[first_row * n_embd + col]) * first_scale) * weights[first_row];
 
     for (int expert = 1; expert < n_expert_used; ++expert) {
         const uint64_t row   = first_row + expert;
         const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
-        sum += (experts[row * n_embd + col] * scale) * weights[row];
+        sum += (ggml_cuda_cast<float>(experts[row * n_embd + col]) * scale) * weights[row];
     }
-    dst[token * n_embd + col] = sum;
+    dst[token * n_embd + col] = ggml_cuda_cast<T>(sum);
 }
 
-static void launch_moe_weighted_reduction(const float * experts,
+template <typename T>
+static void launch_moe_weighted_reduction(const T *     experts,
                                           const float * expert_scale,
                                           const float * weights,
-                                          float *       dst,
+                                          T *           dst,
                                           int64_t       n_embd,
                                           int64_t       n_tokens,
                                           int           n_expert_used,
@@ -49,7 +54,7 @@ static void launch_moe_weighted_reduction(const float * experts,
     constexpr int threads = 256;
     const int64_t n_col_blocks = (n_embd + threads - 1) / threads;
     const dim3 blocks(columns_first ? n_col_blocks : n_tokens, columns_first ? n_tokens : n_col_blocks, 1);
-    moe_weighted_reduction_f32
+    moe_weighted_reduction<T>
         <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used, columns_first);
 }
 
@@ -58,10 +63,10 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                          const ggml_tensor *         expert_scale,
                                          const ggml_tensor *         weights,
                                          ggml_tensor *               dst) {
-    GGML_ASSERT(experts->type == GGML_TYPE_F32);
+    GGML_ASSERT(experts->type == GGML_TYPE_F32 || experts->type == GGML_TYPE_BF16);
     GGML_ASSERT(weights->type == GGML_TYPE_F32);
     GGML_ASSERT(expert_scale == nullptr || expert_scale->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == experts->type);
     GGML_ASSERT(ggml_is_contiguous(experts));
     GGML_ASSERT(ggml_is_contiguous(weights));
     GGML_ASSERT(expert_scale == nullptr || ggml_is_contiguous(expert_scale));
@@ -79,7 +84,7 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
 #else
     constexpr int64_t max_tokens = 1024;
 #endif
-    columns_first = baiinf_parity_reduction &&
+    columns_first = baiinf_parity_reduction && experts->type == GGML_TYPE_F32 &&
         ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
         experts->ne[0] == 2048 && experts->ne[1] == 8 && experts->ne[2] >= 33 &&
         experts->ne[2] <= max_tokens && experts->ne[3] == 1 &&
@@ -90,9 +95,13 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     GGML_UNUSED(baiinf_parity_reduction);
 #endif
 
-    launch_moe_weighted_reduction((const float *) experts->data,
-                                  expert_scale ? (const float *) expert_scale->data : nullptr,
-                                  (const float *) weights->data,
-                                  (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, columns_first, stream);
+    const float * expert_scale_d = expert_scale ? (const float *) expert_scale->data : nullptr;
+    if (experts->type == GGML_TYPE_BF16) {
+        launch_moe_weighted_reduction((const nv_bfloat16 *) experts->data, expert_scale_d, (const float *) weights->data,
+                                      (nv_bfloat16 *) dst->data, n_embd, n_tokens, (int) n_expert_used, columns_first, stream);
+    } else {
+        launch_moe_weighted_reduction((const float *) experts->data, expert_scale_d, (const float *) weights->data,
+                                      (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, columns_first, stream);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
